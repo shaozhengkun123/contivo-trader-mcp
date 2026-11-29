@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -64,6 +65,19 @@ def _harden_connection() -> None:
 
 RATE_WINDOW_S = 60
 RATE_MAX_PER_MIN = int(os.environ.get("CONTIVO_TRADER_RATE_MAX", "30"))
+
+# SSE 通道（GET /mcp）的连接上限与存活时长。公网开放后若不限并发，
+# 单个客户端开满长连接就能占死线程池。存活时长不宜过长：客户端握手完并不需要
+# 服务端一直挂着，早点释放才能保证正常客户端不被误拒。
+# 上限必须小于监听 backlog（见 main() 里的 request_queue_size），
+# 否则超限的连接在进不到应用层之前就被内核 reset，客户端拿到的是连接重置
+# 而不是明确的 429。
+SSE_MAX_CONNS = int(os.environ.get("CONTIVO_TRADER_SSE_MAX", "32"))
+SSE_MAX_SECONDS = int(os.environ.get("CONTIVO_TRADER_SSE_SECONDS", "30"))
+SSE_PING_SECONDS = 10
+
+_sse_open = 0
+_sse_lock = threading.Lock()
 
 _hits: dict[str, list[float]] = {}
 _hits_lock = threading.Lock()
@@ -119,11 +133,55 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._send(204, b"", "text/plain")
 
+    def do_HEAD(self):
+        # 规范允许用 HEAD 做探活；原来没实现会回 501。
+        if self.path.startswith("/mcp"):
+            self.send_response(200)
+            for k, v in CORS_HEADERS.items():
+                self.send_header(k, v)
+            self.end_headers()
+            return
+        self.send_response(405)
+        self.end_headers()
+
+    def _sse_stream(self):
+        """GET /mcp：streamable-http 的服务端推送通道。
+
+        本服务是无状态的（notification 走 POST 并回 202），本身不需要主动推送，
+        但部分 MCP 客户端与托管代理会先 GET 探活、要求一条长期存在的
+        text/event-stream；回 405 会让它们判定源站不支持 streamable-http。
+        这里保持连接并周期性发心跳注释，并发数受限，避免公网开放时线程被挂死。
+        """
+        global _sse_open
+        with _sse_lock:
+            if _sse_open >= SSE_MAX_CONNS:
+                self._json(429, {"jsonrpc": "2.0", "id": None,
+                                 "error": {"code": -32000, "message": "SSE 连接数已达上限，请稍后再试"}})
+                return
+            _sse_open += 1
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            for k, v in CORS_HEADERS.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.close_connection = True
+            deadline = time.monotonic() + SSE_MAX_SECONDS
+            while time.monotonic() < deadline:
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                time.sleep(SSE_PING_SECONDS)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with _sse_lock:
+                _sse_open -= 1
+
     def do_GET(self):
         if self.path.startswith("/mcp"):
-            # Streamable HTTP 的 GET 用于开 SSE 流；本服务是无状态单响应，不支持。
-            self._json(405, {"jsonrpc": "2.0", "id": None,
-                             "error": {"code": -32600, "message": "本服务不支持 GET SSE 流，请用 POST"}})
+            self._sse_stream()
             return
         if self.path in ("/", "/health"):
             self._json(200, {
@@ -174,11 +232,18 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, resp)
 
 
+class _Server(ThreadingHTTPServer):
+    # backlog 必须在实例化前定好：HTTPServer.__init__ 里就会 listen()，
+    # 构造完再改 request_queue_size 不生效（默认只有 5）。backlog 太小的话，
+    # 突发并发连接在进到应用层之前就被内核 reset，客户端拿到的是连接重置而不是 429。
+    request_queue_size = 64
+
+
 def main() -> None:
     host = os.environ.get("CONTIVO_TRADER_HOST", "127.0.0.1")
     port = int(os.environ.get("CONTIVO_TRADER_PORT", "8756"))
     _harden_connection()
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = _Server((host, port), Handler)
     srv.daemon_threads = True
     sys.stderr.write(f"[contivo-trader] http listening on {host}:{port} "
                      f"({len(TOOLS)} tools)\n")
