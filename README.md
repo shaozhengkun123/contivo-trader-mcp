@@ -4,6 +4,7 @@
 行情、估值、因子、数据集目录与数据治理状态。
 
 - 端点形态：**公网 Streamable HTTP**（`https://contivo-trader.supersubject.ai/mcp`）＋ 本地 stdio，两端工具与口径完全一致
+- 机器可读元数据：`https://contivo-trader.supersubject.ai/server.json`（MCP 注册表格式，目录平台按它抓服务名与接入方式）
 - 公网形态的实现：本机 launchd 常驻 HTTP 服务（127.0.0.1:8756，`http_server.py`）经 cloudflared 隧道对外；**数据不出本机**
 - 依赖：只用标准库 + 项目 `.venv` 里已有的 `duckdb`，**不新增任何包**
 - 源文件：`tools/mcp_invest/server.py`（工具实现与 stdio 传输）、`tools/mcp_invest/http_server.py`（公网传输层）
