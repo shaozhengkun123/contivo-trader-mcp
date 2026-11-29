@@ -1,0 +1,10 @@
+{
+  "name": "contivo-trader",
+  "version": "1.0.0",
+  "description": "Contivo 交易员 · 投资数据取数：自建投资数据库的只读快照，提供行情、估值、因子、指数成分与受限只读 SQL；持仓与期货结算单不可达。",
+  "mcpServers": {
+    "contivo-trader": {
+      "httpUrl": "https://contivo-trader.supersubject.ai/mcp"
+    }
+  }
+}
