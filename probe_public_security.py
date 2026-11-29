@@ -5,6 +5,7 @@
 同时做一次正常查询，确认封锁没有误伤。
 """
 import json
+import time
 import urllib.request
 
 URL = "https://contivo-trader.supersubject.ai/mcp"
@@ -46,8 +47,16 @@ def call(method, params=None, req_id=1):
             "User-Agent": "contivo-probe/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
+    # 本机经 Clash TUN + fake-ip 访问 Cloudflare 偶发 TLS 中断，重试几次。
+    last = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(2)
+    raise RuntimeError(f"请求失败（重试 5 次）：{last}")
 
 
 def text_of(result):
