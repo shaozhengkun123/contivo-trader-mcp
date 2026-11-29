@@ -116,7 +116,11 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # 日志走 stderr，别污染 stdout
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        try:
+            ua = (self.headers.get("User-Agent") or "-")[:48]
+        except Exception:  # noqa: BLE001
+            ua = "-"
+        sys.stderr.write("%s - %s [%s]\n" % (self.address_string(), fmt % args, ua))
 
     def _send(self, code: int, body: bytes, ctype: str = "application/json"):
         self.send_response(code)
