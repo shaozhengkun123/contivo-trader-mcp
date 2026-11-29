@@ -1,67 +1,103 @@
-# Contivo 交易员 · 投资数据取数
+# Contivo 交易员 · 投资数据库 MCP（`contivo-trader`）
 
-Contivo 交易员是 Contivo 品牌下的**第三个独立服务**（另两个是 Contivo 精算师、Contivo 占卜师）。
-它把一套自建的投资数据库以 **MCP 工具**的形式对外只读开放：行情、估值、因子、指数成分、数据集目录，
-以及一条受限的只读 SQL。
+把《超级投资家》的本地 DuckDB 仓暴露成 MCP 工具，让任何 AI 客户端直接查
+行情、估值、因子、数据集目录与数据治理状态。
 
-## 接入
+- 端点形态：**公网 Streamable HTTP**（`https://contivo-trader.supersubject.ai/mcp`）＋ 本地 stdio，两端工具与口径完全一致
+- 公网形态的实现：本机 launchd 常驻 HTTP 服务（127.0.0.1:8756，`http_server.py`）经 cloudflared 隧道对外；**数据不出本机**
+- 依赖：只用标准库 + 项目 `.venv` 里已有的 `duckdb`，**不新增任何包**
+- 源文件：`tools/mcp_invest/server.py`（工具实现与 stdio 传输）、`tools/mcp_invest/http_server.py`（公网传输层）
+- 自检：`test_server.py`（stdio 协议往返 + 安全断言）、`verify_streamable_http.py`（公网协议路径 + SSE 上限）、`probe_public_security.py`（公网文件读取绕过探测）
+- 公网接入参数与踩坑：`/Users/szk/坤哥的商业观察/05-系统工具/rules-mcp/接入清单.md`
 
-- 端点：`https://contivo-trader.supersubject.ai/mcp`
-- 传输：Streamable HTTP｜鉴权：无（只读）｜限流：每 IP 每分钟 30 次
-- 工具数：9
+## 形态：公网 + 本地双形态
 
-```json
-{ "mcpServers": { "contivo-trader": { "type": "streamable-http", "url": "https://contivo-trader.supersubject.ai/mcp" } } }
-```
+2026-11-29 起公网开放（用户拍板）。公网形态**不是**把数据库搬上云：
 
-不支持 MCP 的工具可以直接调 JSON-RPC：
+- 主库 278 GiB、快照 4.3T 搬不进 Cloudflare Worker，所以公网形态是「服务跑在本机、数据不出本机」，由本机 HTTP 服务 + 隧道对外提供。
+- 库里有真实持仓（`configs/holdings_current.json`）与期货结算单（`PORTFOLIO_LEDGER.md`，含第三方姓名、客户号、期初结存与保证金占用），两者在 DuckDB 之外。公网进程启动时在引擎层关闭外部文件访问（`enable_external_access=false` + `disabled_filesystems='LocalFileSystem'`），自由 SQL 另有正则拦截 `read_csv` / `read_text` / `glob` 等表函数；两道防护都要验。
+- **不提供任何持仓/台账类工具**——服务只读行情、估值、因子、目录与状态。
+
+## 数据读取纪律
+
+- **只读快照，不直连主库**。遵守 `AGENTS.md`「研究会话禁止直连主库」：
+  写者持锁时只读连接会被拒，因此统一读 `data_cache/snapshots/` 下最新快照。
+  每个工具返回都带 `snapshot:market_YYYYMMDD_HHMMSS.duckdb` 标签，
+  调用方据此知道数据截止点（快照一般落后主库几十分钟）。
+- 连接层复用项目自己的 `src/db/connect.py::open_for_read()`，不另写连接逻辑。
+- `query_sql` 走 DuckDB `read_only` 连接，并额外做语句白名单：
+  只放行 `SELECT` / `WITH`，拦截 `attach/copy/export/install/load/pragma/
+  insert/update/delete/create/drop/alter/truncate/merge/set/call` 等关键字，
+  并截断返回行数与列宽。
+
+## 工具一览
+
+| 工具 | 作用 |
+|---|---|
+| `data_status` | 各表最新日期、dataset_catalog 状态/分层分布、高危质量检查项、DATA_VALIDATION_STATUS 摘要 |
+| `list_datasets` | 检索 1400+ 数据集目录（按关键词/层/schema/状态），带 `pit_safe` 与来源 |
+| `dataset_detail` | 单个数据集的登记信息、覆盖区间、可用性标记 |
+| `get_prices` | 日线行情：A股 / 港股 / 美股 / 期货 |
+| `get_valuation` | 估值截面：PE(TTM)、PB、PS、股息率、换手率、市值 |
+| `list_symbols` | 标的清单与检索：A股 / 港股 / 美股 / ETF / 期货合约 |
+| `get_factor` | 因子值 + 因子元信息（IC 均值、ICIR、样本区间） |
+| `index_members` | 指数成分与权重（`idx.weight`） |
+| `query_sql` | 受限只读 SQL，用于目录外的临时取数 |
+
+## 挂到客户端
+
+Codex CLI（已配好，`~/.codex/config.toml`）：
 
 ```bash
-curl -s -X POST https://contivo-trader.supersubject.ai/mcp \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"data_status","arguments":{}}}'
+codex mcp add contivo-trader -- /Users/szk/超级投资家/.venv/bin/python \
+  /Users/szk/超级投资家/tools/mcp_invest/server.py
 ```
 
-## 工具
+Claude Code / Claude Desktop（`~/.claude.json` 或 settings）：
 
-| 工具 | 做什么 |
-|---|---|
-| `data_status` | 各表最新日期、数据集目录状态分布、高危质量检查项 |
-| `list_datasets` | 检索数据集目录（1400+ 数据集，带 PIT 安全标记与来源） |
-| `dataset_detail` | 单个数据集的来源、主键、分区、行数与日期覆盖区间 |
-| `get_prices` | 日线行情：开高低收、涨跌幅、成交量额（cn / hk / us / fut） |
-| `get_valuation` | 估值截面：PE(TTM)、PB、PS、股息率、换手率、市值 |
-| `list_symbols` | 标的清单与检索：A股、港股、美股、ETF、期货合约 |
-| `get_factor` | 因子值与因子元信息（IC 均值 / ICIR、样本区间） |
-| `index_members` | 指数成分与权重，如 `000300.SH` 沪深300 |
-| `query_sql` | 受限只读 SQL：只放行 `SELECT` / `WITH`，写语句与 DDL 被拦截 |
+```json
+{ "mcpServers": {
+    "contivo-trader": {
+      "command": "/Users/szk/超级投资家/.venv/bin/python",
+      "args": ["/Users/szk/超级投资家/tools/mcp_invest/server.py"]
+    }
+} }
+```
 
-## 安全边界
+Kimi Code CLI（`~/.kimi-code/mcp.json`）与 MiniMax Code（`mcp-manage`）同形。
 
-服务是**只读快照**，并且：
+## 可复制粘贴提示词（给本机 AI 工具）
 
-1. **持仓与期货结算单不可达**。它们是 DuckDB 之外的独立文件（`configs/holdings_current.json`、
-   `PORTFOLIO_LEDGER.md`），服务不读、不暴露。HTTP 形态下从引擎层关闭外部文件访问
-   （`enable_external_access=false` + `disabled_filesystems='LocalFileSystem'`），
-   `read_csv` / `read_text` / `glob` 等表函数一并被拒——SQL 里另有一道正则拦截。
-2. **只读**。DuckDB 以 read_only 连接；自由 SQL 走语句白名单 + 行数截断。
-3. **只对快照取数**，不直连主库；每次响应都带快照时间，调用方能看出数据截止点。
+交易员是**本地 stdio 服务**，没有公网端点。把下面这段贴给本机的 AI 工具
+（Claude Code / Cursor / Codex / Kimi Code / MiniMax Code），它就知道怎么用：
 
-## 数据性质
+```
+我要查本地投资数据库。请使用「Contivo 交易员」MCP（本地 stdio 服务 contivo-trader），不要凭记忆报数字。
 
-这是持有者自建库的对外只读快照，**不是交易所授权行情源**。引用数字时请附上数据集与快照日期。
+可用工具：data_status（数据新鲜度与治理状态）、list_datasets / dataset_detail（数据集目录与明细）、get_prices（行情）、get_valuation（估值指标）、list_symbols（标的代码与名称）、get_factor（因子值）、index_members（指数成分）、query_sql（只读 SQL，只放行 SELECT/WITH，写语句与 DDL 会被拦截）。
 
-## 源码
+回答纪律：
+1. 报任何数字都要说明取自哪个数据集、哪个快照日期。
+2. 数据是时点快照。先看 data_status 再回答，不要用过期快照冒充最新。
+3. 只做取数与事实陈述，不给买卖建议、不给仓位建议。
+4. 服务只读，不暴露我的持仓与期货结算单；不要试图通过 SQL 读取它们。
+```
 
-- `server.py` — 工具实现与 JSON-RPC 分发（stdio 与 HTTP 共用）
-- `http_server.py` — 公网 HTTP 传输层（CORS、限流、引擎层文件访问封锁）
+同一份提示词也放在 Contivo 品牌入口页 `https://contivo.supersubject.ai/`（三个服务各自独立成条）。
 
-两者依赖本机的投资数据库项目（未公开），clone 后需自行接入 DuckDB 快照才能运行；
-直接对接现成端点即可用。
+## 自检
 
-## 同品牌其它服务
+```bash
+cd /Users/szk/超级投资家 && .venv/bin/python tools/mcp_invest/test_server.py
+```
 
-- Contivo 精算师：`https://contivo-actuary.supersubject.ai/mcp`
-- Contivo 占卜师：`https://contivo-oracle.supersubject.ai/mcp`
-- 品牌索引页：https://contivo.supersubject.ai/
+覆盖：initialize 握手、工具清单完整性、`get_prices` 真取到行情、
+写语句被拦截、只读 SQL 可执行、未知工具返回错误、缺参数有提示。
+
+## 已知边界
+
+- 因子表 `factors.values` 最新只到 20260626，比行情落后约 5 个月；
+  `data_status` 会列出各表真实最新日期，用前先看。
+- `dataset_catalog` 里 4 个数据集状态仍是 `planned`，不要当成已有数据引用。
+- 自由 SQL 在大表（如 `cn.mins_1min` 20 亿行）上可能很慢，先用
+  `meta.asset_inventory` 确认行数与日期区间再查。
