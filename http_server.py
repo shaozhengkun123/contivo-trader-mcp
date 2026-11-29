@@ -14,6 +14,8 @@
 3. **只读查询** —— DuckDB read_only 连接，自由 SQL 走语句白名单 + 行数截断。
 
 依赖：只用标准库 + 项目 .venv 里已有的 duckdb，不新增任何包。
+
+HTTP 端点：POST/GET /mcp（MCP 协议）、GET /（探活）、GET /server.json（注册表元数据）。
 """
 from __future__ import annotations
 
@@ -32,6 +34,10 @@ sys.path.insert(0, str(REPO / "tools" / "mcp_invest"))
 from server import TOOLS, TOOL_BY_NAME, handle, source_label  # noqa: E402
 
 PROTOCOL = "2024-11-05"
+
+# MCP 注册表格式的服务元数据：目录平台按这个文件抓名称与接入方式。
+# 同一份文件在公开仓库根目录与本目录各放一份，改动要同步。
+SERVER_MANIFEST = json.loads(Path(__file__).with_name("server.json").read_text("utf-8"))
 
 
 def _harden_connection() -> None:
@@ -194,6 +200,9 @@ class Handler(BaseHTTPRequestHandler):
                 "tools": len(TOOLS),
                 "source": source_label() if os.environ.get("CONTIVO_TRADER_EAGER") else "lazy",
             })
+            return
+        if self.path == "/server.json":
+            self._json(200, SERVER_MANIFEST)
             return
         self._json(404, {"error": "not found"})
 
