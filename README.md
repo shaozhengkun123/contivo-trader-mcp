@@ -1,5 +1,7 @@
 # Contivo 交易员 · 投资数据库 MCP（`contivo-trader`）
 
+[![Listed on AllMCPs](https://allmcps.com/api/badge/contivo-trader?style=shield)](https://allmcps.com/mcp/contivo-trader)
+
 把《超级投资家》的本地 DuckDB 仓暴露成 MCP 工具，让任何 AI 客户端直接查
 行情、估值、因子、数据集目录与数据治理状态。
 
